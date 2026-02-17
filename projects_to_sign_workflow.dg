@@ -1,0 +1,326 @@
+// ============================================================
+//  SCRIPT: Zoho Projects → Zoho Sign Auto Document Sender
+//  AUTHOR: Rafiullah Nikzad | rafiullahnikzad.netlify.app
+//  PURPOSE: Fetch PDF attachments from a Zoho Projects task
+//           and automatically send them to a client for
+//           e-signature via Zoho Sign.
+//
+//  CONNECTIONS REQUIRED:
+//    - projects_conn  → Zoho Projects OAuth connection
+//    - workdriveconn  → Zoho WorkDrive OAuth connection
+//    - zohosign       → Zoho Sign OAuth connection
+//
+//  INPUT PARAMETER:
+//    - projectId (string) → passed when calling this function
+//
+//  CUSTOM FIELDS ON TASK:
+//    - UDF_CHAR18 → Client Email
+//    - UDF_CHAR2  → Client Name
+//
+//  DATA CENTER: Zoho EU (.zoho.eu)
+//  NOTE: Change .eu to .com if you are on the US data center
+// ============================================================
+
+
+// ── CONFIGURATION ───────────────────────────────────────────
+// Your Zoho Projects portal ID (found in the portal URL)
+portalId = "bruagdesignfactoryag";
+// projectId is passed as a parameter from the workflow trigger
+// ────────────────────────────────────────────────────────────
+
+
+// ============================================================
+// STEP 1: FETCH TASKS FROM THE PROJECT
+// ============================================================
+// Build the API URL to list all tasks under the given project
+tasksUrl = "https://projectsapi.zoho.eu/restapi/portal/" + portalId + "/projects/" + projectId + "/tasks/";
+
+// Make a GET request to the Zoho Projects API
+tasksResponse = invokeurl
+[
+    url     : tasksUrl
+    type    : GET
+    connection: "projects_conn"
+];
+
+// Extract the tasks list; default to empty list if null
+tasksList = ifnull(tasksResponse.get("tasks"), List());
+info "Total Tasks Found: " + tasksList.size();
+
+// Stop if no tasks exist in the project
+if(tasksList.size() == 0)
+{
+    info "❌ No tasks found in project";
+    return "No tasks found";
+}
+
+// Get the first task in the list
+// To target a specific task, change the index: tasksList.get(1), etc.
+firstTask = tasksList.get(0);
+taskId    = firstTask.get("id_string");  // task ID as string (used in API calls)
+taskName  = firstTask.get("name");       // human-readable task name
+
+info "Task ID: " + taskId;
+info "Task Name: " + taskName;
+
+
+// ============================================================
+// STEP 2: EXTRACT CLIENT EMAIL & NAME FROM CUSTOM FIELDS
+// ============================================================
+// Initialize variables — will be populated from custom fields
+clientEmail = "";
+clientName  = "";
+
+// Get the custom_fields array from the task object
+customFields = firstTask.get("custom_fields");
+
+if(customFields != null)
+{
+    // Loop through each custom field on the task
+    for each cf in customFields
+    {
+        cfColumn = cf.get("column_name"); // API column key (e.g., UDF_CHAR18)
+        cfValue  = cf.get("value");       // the field's current value
+
+        // Map UDF_CHAR18 → Client Email
+        if(cfColumn == "UDF_CHAR18")
+        {
+            clientEmail = ifnull(cfValue, "");
+        }
+
+        // Map UDF_CHAR2 → Client Name
+        if(cfColumn == "UDF_CHAR2")
+        {
+            clientName = ifnull(cfValue, "");
+        }
+    }
+}
+
+info "Client Email: " + clientEmail;
+info "Client Name:  " + clientName;
+
+// Validate — both fields must be populated to continue
+if(clientEmail == "" || clientName == "")
+{
+    info "❌ Client Email or Name is missing in custom fields";
+    return "Missing client details";
+}
+
+
+// ============================================================
+// STEP 3: FETCH TASK ATTACHMENTS (using V3 API)
+// ============================================================
+// Note: V3 API endpoint is used here because it correctly returns
+// the 'third_party_file_id' needed to download from WorkDrive.
+attachUrl = "https://projectsapi.zoho.eu/api/v3/portal/" + portalId
+            + "/projects/" + projectId
+            + "/tasks/" + taskId + "/attachments";
+
+attachResponse  = invokeurl
+[
+    url     : attachUrl
+    type    : GET
+    connection: "projects_conn"
+];
+
+// Default to empty list if no attachments found
+attachmentsList = ifnull(attachResponse.get("attachment"), List());
+info "Found " + attachmentsList.size() + " attachments on task";
+
+
+// ============================================================
+// STEP 4: DOWNLOAD ALL PDF ATTACHMENTS FROM WORKDRIVE
+// ============================================================
+// We collect file contents and names in parallel lists
+// so we can reference them together later
+pdfFilesList = List(); // stores raw file byte content
+pdfNames     = List(); // stores corresponding file names (for logging)
+
+for each attachment in attachmentsList
+{
+    fileName        = attachment.get("name");            // e.g., "Contract.pdf"
+    fileType        = attachment.get("type");            // MIME type or extension
+    workdriveFileId = attachment.get("third_party_file_id"); // WorkDrive file ID
+
+    // Only process PDF files — skip images, spreadsheets, etc.
+    if(fileType.contains("pdf"))
+    {
+        info "Downloading PDF: " + fileName;
+
+        // Build the WorkDrive download URL using the file ID
+        wdDownloadUrl = "https://workdrive.zoho.eu/api/v1/download/" + workdriveFileId;
+
+        // Set headers to receive the file as binary content
+        headerMap = Map();
+        headerMap.put("Accept", "application/octet-stream");
+
+        // Download the file content from WorkDrive
+        fileContent = invokeurl
+        [
+            url     : wdDownloadUrl
+            type    : GET
+            headers : headerMap
+            connection: "workdriveconn"
+        ];
+
+        // Store the file content and name for the Sign upload step
+        pdfFilesList.add(fileContent);
+        pdfNames.add(fileName);
+
+        info "✅ Downloaded: " + fileName;
+    }
+}
+
+info "Total PDFs collected: " + pdfFilesList.size();
+
+// Stop if no PDFs were found among the attachments
+if(pdfFilesList.size() == 0)
+{
+    info "⚠️ No PDF files found in attachments";
+    return "No PDFs found";
+}
+
+
+// ============================================================
+// STEP 5: UPLOAD ALL PDFs TO ZOHO SIGN
+// ============================================================
+// Upload all collected PDF files as a single signing request.
+// The built-in zoho.sign.createDocument() handles multi-file upload.
+signResponse = zoho.sign.createDocument(pdfFilesList, Map(), "zohosign");
+info "Upload Response: " + signResponse;
+
+// Validate upload was successful
+if(signResponse.get("status") != "success")
+{
+    info "❌ Upload to Zoho Sign failed: " + signResponse;
+    return "Upload failed";
+}
+
+// Extract the request ID and list of uploaded document objects
+requestId   = signResponse.get("requests").get("request_id");
+documentIds = signResponse.get("requests").get("document_ids"); // list of {document_id, total_pages}
+
+info "Sign Request ID: " + requestId;
+info "Total Documents Uploaded: " + documentIds.size();
+
+
+// ============================================================
+// STEP 6: GET THE "SIGNATURE" FIELD TYPE ID FROM ZOHO SIGN
+// ============================================================
+// Zoho Sign requires a specific field_type_id when adding fields.
+// We fetch all available field types and find the one named "Signature".
+fieldTypesResp = zoho.sign.getFieldIds("zohosign");
+signFieldId    = ""; // will hold the ID for the Signature field type
+
+for each ft in fieldTypesResp.get("field_types")
+{
+    if(ft.get("field_type_name") == "Signature")
+    {
+        signFieldId = ft.get("field_type_id");
+        break; // stop as soon as we find it
+    }
+}
+
+info "Signature Field Type ID: " + signFieldId;
+
+
+// ============================================================
+// STEP 7: BUILD SIGNATURE FIELDS FOR EACH DOCUMENT
+// ============================================================
+// We add one signature field per document, placed on the last page.
+// All fields will be assigned to the same signer (the client).
+fieldList    = List(); // collects all field objects to pass to the action
+fieldCounter = 1;      // used to give each field a unique name
+
+for each docInfo in documentIds
+{
+    docId      = docInfo.get("document_id"); // unique ID for this document in the request
+    totalPages = docInfo.get("total_pages"); // number of pages in the document
+    lastPage   = totalPages - 1;             // page index is 0-based, so last page = totalPages - 1
+
+    info "Adding signature to Document " + fieldCounter
+         + " (ID: " + docId + ", Last Page: " + lastPage + ")";
+
+    // Build the signature field object for this document
+    fieldObj = Map();
+    fieldObj.put("field_name",     "Signature_" + fieldCounter); // unique field identifier
+    fieldObj.put("field_type_name","Signature");                  // human-readable type name
+    fieldObj.put("field_label",    "Signature " + fieldCounter);  // label shown on the document
+    fieldObj.put("field_category", "image");                      // Signature is an image-type field
+    fieldObj.put("field_type_id",  signFieldId);                  // ID fetched in Step 6
+    fieldObj.put("document_id",    docId);                        // link field to this specific doc
+    fieldObj.put("page_no",        lastPage);                     // place on the last page
+    fieldObj.put("is_mandatory",   true);                         // signer must complete this field
+
+    // Position and size of the signature box (in pixels)
+    // Adjust these values to move/resize the signature area
+    fieldObj.put("x_coord",    70);  // distance from left edge
+    fieldObj.put("y_coord",   480);  // distance from top edge
+    fieldObj.put("abs_width",  200); // width of the signature box
+    fieldObj.put("abs_height",  50); // height of the signature box
+
+    fieldList.add(fieldObj);
+    fieldCounter = fieldCounter + 1;
+}
+
+info "Total signature fields prepared: " + fieldList.size();
+
+
+// ============================================================
+// STEP 8: SUBMIT THE SIGNING REQUEST TO THE CLIENT
+// ============================================================
+// Build the signer action object with the client's details
+actionObj = Map();
+actionObj.put("recipient_name",  clientName);  // client's full name
+actionObj.put("recipient_email", clientEmail); // client's email address
+actionObj.put("action_type",     "SIGN");       // SIGN = the recipient must sign
+actionObj.put("fields",          fieldList);    // attach all signature fields to this signer
+
+// Wrap the action in a list (supports multiple signers if needed)
+actionList = List();
+actionList.add(actionObj);
+
+// Build the full request data payload
+requestData = Map();
+requestData.put("actions", actionList);
+
+// Zoho Sign API requires the data nested under "requests"
+dataWrapper = Map();
+dataWrapper.put("requests", requestData);
+
+// Build the submit API endpoint URL
+submitUrl = "https://sign.zoho.eu/api/v1/requests/" + requestId + "/submit";
+
+// The Zoho Sign API expects data as a stringified JSON under the "data" param
+paramMap = Map();
+paramMap.put("data", dataWrapper.toString());
+
+// Make the POST request to submit the signing request
+submitResp = invokeurl
+[
+    url        : submitUrl
+    type       : POST
+    parameters : paramMap
+    connection : "zohosign"
+];
+
+info "Submit Response: " + submitResp;
+
+
+// ============================================================
+// STEP 9: HANDLE THE RESULT
+// ============================================================
+// Zoho Sign returns code 0 on success
+if(submitResp.get("code") == 0)
+{
+    info "✅ SUCCESS! Signing request sent.";
+    info "Sent to: " + clientName + " (" + clientEmail + ")";
+    info "Documents included: " + pdfNames;
+    return "Success - Sent to " + clientEmail;
+}
+else
+{
+    // Log the full error response for debugging
+    info "❌ Submit failed. Response: " + submitResp;
+    return "Submit failed";
+}
